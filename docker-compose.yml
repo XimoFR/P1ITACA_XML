@@ -24,8 +24,25 @@ services:
     networks:
       - bigdata-net
 
+  minio:
+    # minio/minio:latest ya no está disponible en Docker Hub: imagen del apartado 2
+    image: docker.io/pgsty/silo:latest
+    container_name: bigdata-minio
+    ports:
+      - "9000:9000"   # API S3
+      - "9001:9001"   # Consola web
+    environment:
+      - MINIO_ROOT_USER=admin
+      - MINIO_ROOT_PASSWORD=${MINIO_PASSWORD}
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio-data:/data
+    networks:
+      - bigdata-net
+
 volumes:
   mongo-data:
+  minio-data:
 
 networks:
   bigdata-net:
