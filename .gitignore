@@ -21,3 +21,6 @@ site/
 
 # Exportaciones XML de ITACA (datos personales)
 data/exportaciones/
+
+# Catálogo local de Iceberg (SQLite)
+lakehouse/*.db
