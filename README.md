@@ -189,3 +189,96 @@ Capturas de Mongo Express (http://localhost:8081, base `itaca`) con las coleccio
 ![Colecciones en Mongo Express](docs/img/mongo_express_colecciones.png)
 
 ![Calificaciones filtradas por curso "2ºDAM"](docs/img/mongo_express_calificaciones.png)
+
+
+## Bitácora de prácticas → Bloque 3
+
+### Despliegue de MinIO (apartado 6)
+
+El Data Lake ya está desplegado. MinIO se ha añadido a `docker-compose.yml` (servicio `minio`, contenedor `bigdata-minio`, volumen persistente `minio-data`). La contraseña se lee de la variable `MINIO_PASSWORD` del fichero `.env`, que no se versiona; en Git solo está la plantilla `.env.example`. Este mismo MinIO lo usan también los Proyectos 2 y 4.
+
+```bash
+docker compose up -d minio          # API en :9000, consola web en http://localhost:9001
+docker compose ps
+pip install -r requirements.txt     # boto3, python-dotenv, pandas, pyiceberg...
+```
+
+**Incidencia:** la imagen `minio/minio:latest` del enunciado ya no se puede descargar de Docker Hub (`pull access denied`). Se usa `docker.io/pgsty/silo:latest`, la imagen del apartado 2, que es compatible con MinIO y trae el cliente `mc`. Así no hay que instalar `mc` en Windows: se ejecuta dentro del contenedor.
+
+```bash
+docker exec bigdata-minio mc alias set local http://localhost:9000 admin <MINIO_PASSWORD>
+docker exec bigdata-minio mc admin info local
+docker exec bigdata-minio mc mb local/datalake
+python datalake/verificar_conexion.py
+docker exec bigdata-minio mc rm local/datalake/raw/test/hola.txt
+```
+
+`verificar_conexion.py` lista el bucket `datalake`, escribe `raw/test/hola.txt` y lo vuelve a leer.
+
+Consola web de MinIO con el bucket `datalake` creado:
+
+![Bucket datalake en la consola de MinIO](docs/img/p6_consola_bucket.png)
+
+### Data Lake del Proyecto 1 (apartado 7)
+
+```bash
+python datalake/subir_raw.py        # JSON de data/raw -> raw/itaca/<tabla>/anyo=.../
+python datalake/generar_trusted.py  # raw (JSON) -> trusted/itaca/<tabla>/anyo=.../<tabla>.parquet
+docker exec bigdata-minio mc tree local/datalake
+```
+
+- `subir_raw.py` coge el JSON más reciente de cada tabla y lo separa por curso académico, sin cambiar ningún registro. Si un objeto ya existe en raw, no lo vuelve a subir, porque **la zona raw no se sobrescribe**.
+- `generar_trusted.py` convierte cada partición a Parquet (snappy). Como pide la práctica, no limpia datos. Solo hace tres cosas para que el Bloque 4 y la práctica de Iceberg puedan leer la tabla:
+  - Unifica los nombres de columna: `Anyo` → `anyo`, `NIA`/`alumno` → `nia`, `contenido`/`codigo` → `modulo`, `nota_numerica` → `nota`.
+  - Pasa la nota a número.
+  - Llama `modulos` a la tabla `contenidos`, igual que en MongoDB.
+- La columna `anyo` toma el mismo valor que la partición (`2025-2026`). En MongoDB sigue siendo `2025`.
+
+Árbol de zonas y particiones generado (`mc tree`):
+
+![mc tree raw/itaca y trusted/itaca](docs/img/p7_mc_tree.png)
+
+**Clave de particionado: `anyo`.** ITACA exporta por curso académico, y las consultas casi nunca mezclan cursos (notas de 2025-2026, alumnos de 2025-2026…). Particionar por `anyo` permite a Spark leer solo la carpeta del curso pedido. Una partición por fecha no tendría sentido: los datos no cambian cada día y saldrían muchas carpetas pequeñas. Se usa el formato `clave=valor` para que Spark detecte la columna solo.
+
+**Tamaño raw (JSON) frente a trusted (Parquet):**
+
+| Tabla | raw (JSON) | trusted (Parquet) |
+|---|---|---|
+| cursos | 85 KB | 36 KB |
+| alumnos | 3.028 KB | 169 KB |
+| modulos (contenidos) | 346 KB | 62 KB |
+| calificaciones | 25.093 KB | 390 KB |
+| **Total** | **28.551 KB (≈28 MB)** | **657 KB** |
+
+Parquet ocupa unas **43 veces menos**. Guarda los datos por columnas y comprime muy bien los valores que se repiten (año, curso, evaluación, tipo de nota). El JSON repite los nombres de los campos en cada registro.
+
+### Lakehouse con Iceberg (apartado 8)
+
+```bash
+pip install "pyiceberg[sql-sqlite,pyarrow,s3fs]==0.10.0"
+python lakehouse/crear_tabla.py          # tabla itaca.calificaciones (2025-2026)
+python lakehouse/consultar_tabla.py
+python lakehouse/corregir_nota.py        # upsert
+python lakehouse/historial.py            # time travel
+python lakehouse/evolucionar_esquema.py  # nueva columna revisada
+```
+
+- El catálogo es SQLite (`lakehouse/catalogo.db`, no se versiona) y los datos y metadatos están en `s3://datalake/lakehouse/`. La configuración está una sola vez en `lakehouse/catalogo.py` y el resto de scripts la importan.
+- **Versión de pyiceberg:** con Python 3.15 la última versión no se instala porque su dependencia `zstandard` todavía no tiene versión para 3.15. Se fija `pyiceberg==0.10.0`, que no la necesita y ya incluye `upsert`.
+- **Caso de uso con datos reales:** el alumno de ejemplo del enunciado (`a1b2c3d4e5`, nota 8.5) no existe en nuestros datos y en ITACA las notas son enteras. Se ha usado una calificación real: 2º DAM (LFP, curso `3306169635`), módulo `0488`, 1ª evaluación, nota **8 → 9**. El NIA anonimizado de ese alumno está en `.env` (`NIA_PRUEBA`) para no publicarlo en Git.
+- `corregir_nota.py` lee primero la fila actual y solo cambia la nota. Si se hiciera el upsert con las seis columnas del enunciado, el resto de columnas de la fila (`tipo_nota`, `ensenanza`…) quedarían a null.
+- `crear_tabla.py` no vuelve a insertar si la tabla ya tiene datos, porque `append` duplicaría las filas.
+
+**Historial de snapshots y time travel** (`historial.py`):
+
+![historial.py](docs/img/p8_time_travel.png)
+
+1. `append`: carga inicial con las 25.944 calificaciones de 2025-2026.
+2. `overwrite`: el upsert quita la fila antigua (quedan 25.943).
+3. `append`: el upsert añade la fila corregida (vuelven a ser 25.944).
+
+El time travel al primer snapshot devuelve la nota original (8.0) y el snapshot actual, la corregida (9.0).
+
+**Evolución de esquema** (`evolucionar_esquema.py`): añadir `revisada` tarda 0,12 s porque solo escribe un nuevo fichero de metadatos: los Parquet de datos son los mismos y todas las filas tienen `revisada` a null.
+
+**Reflexión: el mismo caso solo con Parquet sueltos.** Un fichero Parquet no se puede modificar. Para corregir una sola nota habría que leer el Parquet entero de 2025-2026, cambiar la fila y volver a escribirlo todo. Para no perder la nota anterior habría que guardar a mano una copia con fecha antes de cambiarla. Y si alguien leyera el fichero mientras se reescribe, podría ver datos a medias. Para añadir la columna `revisada` habría que reescribir todos los ficheros. Iceberg hace todo esto con metadatos: cada cambio es un snapshot nuevo, la versión anterior se puede consultar cuando se quiera y queda registrado qué cambió y cuándo.
